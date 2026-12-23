@@ -46,6 +46,7 @@ const STAGED_RESUME_STATE_VERSION: u32 = 1;
 const STAGED_RESUME_STATE_FILE: &str = "resume.json";
 const STAGED_EXTRACT_DIR: &str = "extracted";
 const STAGED_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const STAGED_MAX_CONSECUTIVE_FAILURES: u32 = 12;
 
 #[derive(Debug, Default)]
 struct NewRepoRuntime {
@@ -325,18 +326,68 @@ impl NewRepo {
                         "Starting staged package download"
                     );
                     send_status(&progress_tx, "Downloading package...");
-                    download_package_staged(
-                        http_client,
-                        &blob_url,
-                        &package_path,
-                        &manifest.yarc_id,
-                        manifest.yarc_size,
-                        staged_download_workers,
-                        progress_tx.clone(),
-                        cancellation_token.clone(),
-                    )
-                    .await
-                    .context("Failed to download package")?;
+                    let mut consecutive_failures = 0_u32;
+                    let mut last_completed_bytes: Option<u64> = None;
+                    loop {
+                        match download_package_staged(
+                            http_client,
+                            &blob_url,
+                            &package_path,
+                            &manifest.yarc_id,
+                            manifest.yarc_size,
+                            staged_download_workers,
+                            progress_tx.clone(),
+                            cancellation_token.clone(),
+                        )
+                        .await
+                        {
+                            Ok(()) => break,
+                            Err(error) => {
+                                if cancellation_token.is_cancelled() {
+                                    return Err(error).context("Failed to download package");
+                                }
+                                let completed_bytes = read_staged_resume_completed_bytes(
+                                    &package_path,
+                                    &manifest.yarc_id,
+                                    manifest.yarc_size,
+                                )
+                                .await
+                                .unwrap_or_else(|| last_completed_bytes.unwrap_or(0));
+                                if last_completed_bytes
+                                    .is_some_and(|previous| completed_bytes > previous)
+                                {
+                                    consecutive_failures = 0;
+                                }
+                                last_completed_bytes = Some(completed_bytes);
+                                consecutive_failures += 1;
+                                if consecutive_failures > STAGED_MAX_CONSECUTIVE_FAILURES {
+                                    return Err(error).context("Failed to download package");
+                                }
+                                let delay = staged_retry_delay(consecutive_failures);
+                                warn!(
+                                    error = error.as_ref() as &dyn Error,
+                                    completed_bytes,
+                                    retry_in_seconds = delay.as_secs(),
+                                    "Staged package download failed; retrying automatically"
+                                );
+                                send_status(
+                                    &progress_tx,
+                                    format!(
+                                        "Connection interrupted. Retrying in {}s (attempt {}/{})...",
+                                        delay.as_secs(),
+                                        consecutive_failures,
+                                        STAGED_MAX_CONSECUTIVE_FAILURES
+                                    ),
+                                );
+                                tokio::select! {
+                                    _ = cancellation_token.cancelled() => {
+                                        return Err(error).context("Failed to download package");
+                                    }
+                                    _ = tokio_time::sleep(delay) => {}
+                                }
+                            }
+                        }
+                    }
 
                     ensure_not_cancelled(&cancellation_token)?;
                     send_status(&progress_tx, "Extracting package...");
@@ -900,6 +951,23 @@ fn staged_resume_completed_bytes(state: &StagedResumeState) -> u64 {
     state.total_bytes - state.pending.iter().map(StagedPendingRange::remaining).sum::<u64>()
 }
 
+async fn read_staged_resume_completed_bytes(
+    package_path: &Path,
+    blob_id: &str,
+    total_bytes: u64,
+) -> Option<u64> {
+    let state_path = package_path.parent()?.join(STAGED_RESUME_STATE_FILE);
+    let bytes = fs::read(&state_path).await.ok()?;
+    let state = serde_json::from_slice::<StagedResumeState>(&bytes).ok()?;
+    validate_staged_resume_state(&state, blob_id, total_bytes).ok()?;
+    Some(staged_resume_completed_bytes(&state))
+}
+
+fn staged_retry_delay(consecutive_failures: u32) -> Duration {
+    let exponent = consecutive_failures.saturating_sub(1).min(5);
+    Duration::from_secs((1_u64 << exponent).min(30))
+}
+
 fn staged_resume_ranges(state: &StagedResumeState) -> Vec<StagedRange> {
     state
         .pending
@@ -1426,6 +1494,14 @@ mod tests {
         let mut invalid = state.clone();
         invalid.pending[1].start = invalid.pending[0].start;
         assert!(validate_staged_resume_state(&invalid, "blob", total_bytes).is_err());
+    }
+
+    #[test]
+    fn staged_retry_delay_backs_off_and_caps() {
+        let delays: Vec<u64> =
+            (1..=8).map(|failures| staged_retry_delay(failures).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(staged_retry_delay(100).as_secs(), 30);
     }
 
     #[tokio::test]
