@@ -107,6 +107,7 @@ impl Repo {
         destination_dir: &Path,
         http_client: &reqwest::Client,
         download_mode: DownloadMode,
+        staged_download_workers: u32,
         progress_tx: UnboundedSender<AppDownloadProgress>,
         cancellation_token: CancellationToken,
     ) -> Result<RepoDownloadResult> {
@@ -121,6 +122,7 @@ impl Repo {
                     destination_dir,
                     http_client,
                     download_mode,
+                    staged_download_workers,
                     progress_tx,
                     cancellation_token,
                 )

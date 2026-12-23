@@ -159,8 +159,8 @@ impl DownloadsCatalog {
             .with_context(|| format!("Failed to read {}", root.display()))?;
         while let Some(entry) = rd.next_entry().await? {
             let p = entry.path();
-            if p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase() == DONATE_TMP_DIR
-            {
+            let name = p.file_name().and_then(|name| name.to_str()).unwrap_or("").to_lowercase();
+            if name == DONATE_TMP_DIR || name.ends_with(".yaas-resume") {
                 continue;
             }
             let meta = match entry.metadata().await {
@@ -456,6 +456,20 @@ mod tests {
         .await
         .unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn list_downloads_hides_staged_resume_directories() {
+        let root = TempDir::new().unwrap();
+        release(&root, "Game v1+build", 1).await;
+        let staging = root.path().join(".Game v1+build.yaas-resume");
+        fs::create_dir_all(&staging).await.unwrap();
+        fs::write(staging.join("resume.json"), "{}").await.unwrap();
+
+        let entries = catalog(&root).list_downloads().await.unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Game v1+build");
     }
 
     #[tokio::test]

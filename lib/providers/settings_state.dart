@@ -18,6 +18,7 @@ class SettingsState extends ChangeNotifier {
     cleanupPolicy: DownloadCleanupPolicy.deleteAfterInstall,
     cleanupTiming: DownloadCleanupTiming.afterInstall,
     downloadMode: DownloadMode.staged,
+    stagedDownloadWorkers: 4,
     writeLegacyReleaseJson: false,
     localeCode: 'system',
     navigationRailLabelVisibility: NavigationRailLabelVisibility.selected,

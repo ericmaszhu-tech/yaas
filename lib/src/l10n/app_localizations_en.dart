@@ -428,6 +428,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Staged is usually faster, but needs about twice the app size in free disk space while downloading.';
 
   @override
+  String get settingsStagedDownloadWorkers => 'Staged download workers';
+
+  @override
+  String get settingsStagedDownloadWorkersHelp =>
+      'Number of parallel Range requests used by staged downloads (1-32). Changes apply when a download starts or resumes.';
+
+  @override
   String get settingsWriteLegacyReleaseJson => 'Write legacy release.json';
 
   @override

@@ -310,9 +310,13 @@ impl DownloaderSession {
         progress_tx: UnboundedSender<AppDownloadProgress>,
         cancellation_token: CancellationToken,
     ) -> Result<String> {
-        let (dst_dir, download_mode) = {
+        let (dst_dir, download_mode, staged_download_workers) = {
             let settings = self.settings.borrow();
-            (settings.downloads_location().join(&app_full_name), settings.download_mode)
+            (
+                settings.downloads_location().join(&app_full_name),
+                settings.download_mode,
+                settings.staged_download_workers,
+            )
         };
         info!(app = %app_full_name, dest = %dst_dir.display(), "Starting app download");
         let _ = progress_tx.send(AppDownloadProgress::Status("Preparing download...".to_string()));
@@ -324,6 +328,7 @@ impl DownloaderSession {
                 &dst_dir,
                 &self.http_client,
                 download_mode,
+                staged_download_workers,
                 progress_tx.clone(),
                 cancellation_token.clone(),
             )

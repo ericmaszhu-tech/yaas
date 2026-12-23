@@ -186,6 +186,8 @@
     "settingsDownloadModeStaged": "Staged (parallel download, then extract)",
     "settingsDownloadModeStreamed": "Streamed (download while extracting)",
     "settingsDownloadModeHelp": "Staged is usually faster, but needs about twice the app size in free disk space while downloading.",
+    "settingsStagedDownloadWorkers": "Staged download workers",
+    "settingsStagedDownloadWorkersHelp": "Number of parallel Range requests used by staged downloads (1-32). Changes apply when a download starts or resumes.",
     "settingsWriteLegacyReleaseJson": "Write legacy release.json",
     "settingsWriteLegacyReleaseJsonHelp": "Write release.json in legacy format for compatibility with QLoader",
     "settingsCleanupDeleteAfterInstall": "Remove after installation",

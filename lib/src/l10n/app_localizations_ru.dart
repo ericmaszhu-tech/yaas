@@ -432,6 +432,13 @@ class AppLocalizationsRu extends AppLocalizations {
       'Режим по частям обычно быстрее, но на время загрузки требует примерно вдвое больше свободного места, чем размер приложения. Потоковый режим медленнее, но использует меньше временного места на диске.';
 
   @override
+  String get settingsStagedDownloadWorkers => 'Потоки загрузки по частям';
+
+  @override
+  String get settingsStagedDownloadWorkersHelp =>
+      'Количество параллельных Range-запросов для загрузки по частям (1–32). Изменение применяется при следующем запуске или возобновлении загрузки.';
+
+  @override
   String get settingsWriteLegacyReleaseJson =>
       'Создавать устаревший release.json';
 

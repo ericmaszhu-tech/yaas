@@ -186,6 +186,8 @@
     "settingsDownloadModeStaged": "По частям (параллельно, затем распаковка)",
     "settingsDownloadModeStreamed": "Потоковый (загрузка во время распаковки)",
     "settingsDownloadModeHelp": "Режим по частям обычно быстрее, но на время загрузки требует примерно вдвое больше свободного места, чем размер приложения. Потоковый режим медленнее, но использует меньше временного места на диске.",
+    "settingsStagedDownloadWorkers": "Потоки загрузки по частям",
+    "settingsStagedDownloadWorkersHelp": "Количество параллельных Range-запросов для загрузки по частям (1–32). Изменение применяется при следующем запуске или возобновлении загрузки.",
     "settingsWriteLegacyReleaseJson": "Создавать устаревший release.json",
     "settingsWriteLegacyReleaseJsonHelp": "Сохранять release.json в старом формате для совместимости со QLoader",
     "settingsCleanupDeleteAfterInstall": "Удалять после установки",

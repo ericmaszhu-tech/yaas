@@ -702,6 +702,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             if (settingsState.downloaderSupportsDownloadModeSelection)
               _buildDownloadModeSetting(l10n),
+            if (settingsState.downloaderSupportsDownloadModeSelection &&
+                _currentFormSettings.downloadMode == DownloadMode.staged)
+              _buildStagedDownloadWorkersSetting(l10n),
             SettingSwitchTile(
               icon: Icons.description_outlined,
               title: l10n.settingsWriteLegacyReleaseJson,
@@ -1058,6 +1061,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
       onChanged: (value) {
         setState(() => _currentFormSettings =
             _currentFormSettings.copyWith(downloadMode: value));
+        _checkForChanges();
+      },
+    );
+  }
+
+  Widget _buildStagedDownloadWorkersSetting(AppLocalizations l10n) {
+    return SettingChoiceTile<int>(
+      icon: Icons.alt_route,
+      title: l10n.settingsStagedDownloadWorkers,
+      description: l10n.settingsStagedDownloadWorkersHelp,
+      value: _currentFormSettings.stagedDownloadWorkers,
+      choices: [
+        for (var workers = 1; workers <= 32; workers++)
+          SettingChoice(value: workers, label: '$workers'),
+      ],
+      onChanged: (value) {
+        setState(() {
+          _currentFormSettings =
+              _currentFormSettings.copyWith(stagedDownloadWorkers: value);
+        });
         _checkForChanges();
       },
     );

@@ -117,6 +117,9 @@ pub(crate) struct Settings {
     pub cleanup_policy: DownloadCleanupPolicy,
     pub cleanup_timing: DownloadCleanupTiming,
     pub download_mode: DownloadMode,
+    /// Number of concurrent HTTP Range requests used for staged new-repo downloads.
+    /// Values outside 1..=32 are clamped by the downloader.
+    pub staged_download_workers: u32,
     /// Also write legacy release.json metadata alongside download.json
     pub write_legacy_release_json: bool,
     /// Locale code (language) for the UI
@@ -170,6 +173,7 @@ impl Default for Settings {
             cleanup_policy: DownloadCleanupPolicy::default(),
             cleanup_timing: DownloadCleanupTiming::default(),
             download_mode: DownloadMode::default(),
+            staged_download_workers: 4,
             write_legacy_release_json: false,
             locale_code: "system".to_string(),
             navigation_rail_label_visibility: NavigationRailLabelVisibility::default(),
@@ -540,6 +544,14 @@ mod tests {
         let settings = Settings { cleanup_timing: Timing::AfterDownload, ..Settings::default() };
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+    }
+
+    #[test]
+    fn staged_download_workers_defaults_for_existing_settings() {
+        let settings: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(settings.staged_download_workers, 4);
+        let settings: Settings = serde_json::from_str(r#"{"staged_download_workers":16}"#).unwrap();
+        assert_eq!(settings.staged_download_workers, 16);
     }
 
     #[test]

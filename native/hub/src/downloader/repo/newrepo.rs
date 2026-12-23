@@ -13,6 +13,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use derive_more::Debug;
 use futures::StreamExt as _;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tokio::{
     fs,
@@ -39,8 +40,12 @@ const STREAM_PROGRESS_INTERVAL_MILLIS: u128 = 500;
 const SPEED_SAMPLE_WINDOW: Duration = Duration::from_secs(4);
 const SLOW_NETWORK_WARNING_THRESHOLD: Duration = Duration::from_secs(8);
 const LOCAL_DOWNLOAD_METADATA_PATHS: [&str; 2] = ["metadata.json", "release.json"];
-const STAGED_DOWNLOAD_WORKERS: usize = 4;
 const STAGED_MIN_PART_SIZE: u64 = 32 * 1024 * 1024;
+const MAX_STAGED_DOWNLOAD_WORKERS: u32 = 32;
+const STAGED_RESUME_STATE_VERSION: u32 = 1;
+const STAGED_RESUME_STATE_FILE: &str = "resume.json";
+const STAGED_EXTRACT_DIR: &str = "extracted";
+const STAGED_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 struct NewRepoRuntime {
@@ -188,6 +193,7 @@ impl NewRepo {
         destination_dir: &Path,
         http_client: &reqwest::Client,
         download_mode: DownloadMode,
+        staged_download_workers: u32,
         progress_tx: UnboundedSender<AppDownloadProgress>,
         cancellation_token: CancellationToken,
     ) -> Result<RepoDownloadResult> {
@@ -286,15 +292,32 @@ impl NewRepo {
             .await
             .with_context(|| format!("Failed to create {}", destination_parent.display()))?;
 
-        let temp_dir = create_temp_dir(destination_parent, app_full_name)?;
-        let temp_dir_path = temp_dir.path();
-        debug!(path = %temp_dir_path.display(), "Created temporary extraction directory");
+        let streamed_temp_dir = if download_mode == DownloadMode::Streamed {
+            Some(create_temp_dir(destination_parent, app_full_name)?)
+        } else {
+            None
+        };
+        let work_dir = if let Some(temp_dir) = &streamed_temp_dir {
+            temp_dir.path().to_path_buf()
+        } else {
+            let dir = staged_resume_dir(destination_parent, app_full_name);
+            fs::create_dir_all(&dir)
+                .await
+                .with_context(|| format!("Failed to create {}", dir.display()))?;
+            debug!(path = %dir.display(), "Using persistent staged download directory");
+            dir
+        };
+        let extraction_dir = if download_mode == DownloadMode::Staged {
+            work_dir.join(STAGED_EXTRACT_DIR)
+        } else {
+            work_dir.clone()
+        };
         let download_result = async {
             send_status(&progress_tx, "Starting package download...");
             let blob_url = self.blob_url(&manifest.yarc_id);
             match download_mode {
                 DownloadMode::Staged => {
-                    let package_path = temp_dir_path.join("package.yarc");
+                    let package_path = work_dir.join("package.yarc");
                     debug!(
                         blob_id = %manifest.yarc_id,
                         total_bytes = manifest.yarc_size,
@@ -306,7 +329,9 @@ impl NewRepo {
                         http_client,
                         &blob_url,
                         &package_path,
+                        &manifest.yarc_id,
                         manifest.yarc_size,
+                        staged_download_workers,
                         progress_tx.clone(),
                         cancellation_token.clone(),
                     )
@@ -315,23 +340,32 @@ impl NewRepo {
 
                     ensure_not_cancelled(&cancellation_token)?;
                     send_status(&progress_tx, "Extracting package...");
-                    debug!(path = %package_path.display(), "Starting staged package extraction");
+                    if extraction_dir.exists() {
+                        remove_existing_path(&extraction_dir).await.with_context(|| {
+                            format!("Failed to clear {}", extraction_dir.display())
+                        })?;
+                    }
+                    fs::create_dir_all(&extraction_dir).await.with_context(|| {
+                        format!("Failed to create {}", extraction_dir.display())
+                    })?;
+                    debug!(
+                        path = %package_path.display(),
+                        output = %extraction_dir.display(),
+                        "Starting staged package extraction"
+                    );
                     let package_file = fs::File::open(&package_path)
                         .await
                         .with_context(|| format!("Failed to open {}", package_path.display()))?;
                     YarcReader::new(yarc_key)
-                        .extract_to_directory(package_file, &temp_dir_path)
+                        .extract_to_directory(package_file, &extraction_dir)
                         .await
                         .context("Failed to extract YARC package")?;
-                    fs::remove_file(&package_path)
-                        .await
-                        .with_context(|| format!("Failed to remove {}", package_path.display()))?;
                 }
                 DownloadMode::Streamed => {
                     download_package_streamed(
                         http_client,
                         &blob_url,
-                        temp_dir_path,
+                        &work_dir,
                         yarc_key,
                         manifest.yarc_size,
                         progress_tx.clone(),
@@ -345,14 +379,14 @@ impl NewRepo {
             ensure_not_cancelled(&cancellation_token)?;
             debug!("Restoring extracted file metadata from manifest");
             manifest
-                .apply_metadata_to_directory(&temp_dir_path)
+                .apply_metadata_to_directory(&extraction_dir)
                 .await
                 .context("Failed to restore extracted YARC metadata")?;
             send_status(&progress_tx, "Verifying files...");
             debug!("Verifying extracted directory against manifest");
             ensure!(
                 manifest
-                    .verify_directory(&temp_dir_path)
+                    .verify_directory(&extraction_dir)
                     .await
                     .context("Failed to verify extracted YARC package")?,
                 "Downloaded package contents did not match the manifest"
@@ -360,25 +394,32 @@ impl NewRepo {
 
             send_status(&progress_tx, "Finalizing download...");
             debug!(
-                from = %temp_dir_path.display(),
+                from = %extraction_dir.display(),
                 to = %destination_dir.display(),
                 "Replacing destination directory with verified extraction"
             );
-            replace_directory(temp_dir_path, destination_dir).await
+            replace_directory(&extraction_dir, destination_dir).await
         }
         .await;
 
-        if temp_dir_path.exists() {
-            debug!(path = %temp_dir_path.display(), "Cleaning up temporary directory");
-            if let Err(error) = cleanup_temp_dir(temp_dir_path).await {
-                warn!(
-                    path = %temp_dir_path.display(),
-                    error = error.as_ref() as &dyn Error,
-                    "Failed to clean up temporary directory"
-                );
-            } else {
-                debug!(path = %temp_dir_path.display(), "Finished temporary cleanup");
+        if download_result.is_ok() || download_mode == DownloadMode::Streamed {
+            if work_dir.exists() {
+                debug!(path = %work_dir.display(), "Cleaning up temporary directory");
+                if let Err(error) = cleanup_temp_dir(&work_dir).await {
+                    warn!(
+                        path = %work_dir.display(),
+                        error = error.as_ref() as &dyn Error,
+                        "Failed to clean up temporary directory"
+                    );
+                } else {
+                    debug!(path = %work_dir.display(), "Finished temporary cleanup");
+                }
             }
+        } else {
+            debug!(
+                path = %work_dir.display(),
+                "Keeping staged download data for resume"
+            );
         }
 
         match &download_result {
@@ -545,55 +586,148 @@ async fn download_package_staged(
     client: &reqwest::Client,
     url: &str,
     destination: &Path,
+    blob_id: &str,
     total_bytes: u64,
+    staged_download_workers: u32,
     progress_tx: UnboundedSender<AppDownloadProgress>,
     cancellation_token: CancellationToken,
 ) -> Result<()> {
     ensure!(total_bytes > 0, "Package size must be greater than zero");
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    let staging_dir = destination
+        .parent()
+        .ok_or_else(|| anyhow!("Staged package destination has no parent directory"))?;
+    let state_path = staging_dir.join(STAGED_RESUME_STATE_FILE);
+    let worker_limit = staged_download_workers.clamp(1, MAX_STAGED_DOWNLOAD_WORKERS);
+    let existing_len = match fs::metadata(destination).await {
+        Ok(metadata) => Some(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", destination.display()));
+        }
+    };
+
+    let mut previous_state: Option<StagedResumeState> = None;
+    if existing_len == Some(total_bytes) {
+        match fs::read(&state_path).await {
+            Ok(bytes) => match serde_json::from_slice::<StagedResumeState>(&bytes) {
+                Ok(state) => match validate_staged_resume_state(&state, blob_id, total_bytes) {
+                    Ok(()) => {
+                        debug!(
+                            blob_id,
+                            total_bytes,
+                            completed_bytes = staged_resume_completed_bytes(&state),
+                            pending_ranges = state.pending.len(),
+                            "Loaded staged resume state"
+                        );
+                        previous_state = Some(state);
+                    }
+                    Err(error) => warn!(
+                        blob_id,
+                        error = %error,
+                        "Staged resume state does not match this download; starting over"
+                    ),
+                },
+                Err(error) => warn!(
+                    blob_id,
+                    error = %error,
+                    "Failed to parse staged resume state; starting over"
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!(
+                blob_id,
+                error = %error,
+                "Failed to read staged resume state; starting over"
+            ),
+        }
+    } else if let Some(existing_len) = existing_len {
+        warn!(
+            blob_id,
+            existing_len, total_bytes, "Existing staged package has unexpected size; starting over"
+        );
     }
 
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(destination)
-        .await
-        .with_context(|| format!("Failed to create {}", destination.display()))?;
-    file.set_len(total_bytes)
-        .await
-        .with_context(|| format!("Failed to preallocate {}", destination.display()))?;
-    drop(file);
+    let mut completed_bytes = 0_u64;
+    let ranges = if let Some(state) = previous_state {
+        completed_bytes = staged_resume_completed_bytes(&state);
+        let ranges = staged_resume_ranges(&state);
+        let ranges = rebalance_staged_ranges(ranges, worker_limit);
+        info!(
+            blob_id,
+            total_bytes,
+            completed_bytes,
+            remaining_bytes = total_bytes - completed_bytes,
+            range_count = ranges.len(),
+            staged_download_workers = worker_limit,
+            "Resuming staged package download"
+        );
+        ranges
+    } else {
+        if staging_dir.exists() {
+            remove_existing_path(staging_dir)
+                .await
+                .with_context(|| format!("Failed to reset {}", staging_dir.display()))?;
+        }
+        fs::create_dir_all(staging_dir)
+            .await
+            .with_context(|| format!("Failed to create {}", staging_dir.display()))?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(destination)
+            .await
+            .with_context(|| format!("Failed to create {}", destination.display()))?;
+        file.set_len(total_bytes)
+            .await
+            .with_context(|| format!("Failed to preallocate {}", destination.display()))?;
+        drop(file);
+        let ranges = staged_download_ranges(total_bytes, worker_limit);
+        debug!(
+            url,
+            destination = %destination.display(),
+            total_bytes,
+            range_count = ranges.len(),
+            staged_download_workers = worker_limit,
+            "Downloading package with ranged staged transfer"
+        );
+        ranges
+    };
+    if completed_bytes > 0 {
+        send_status(&progress_tx, "Resuming package download...");
+    }
 
-    let ranges = staged_download_ranges(total_bytes);
-    debug!(
-        url,
-        destination = %destination.display(),
+    let range_written: Vec<Arc<AtomicU64>> =
+        ranges.iter().map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let checkpoint = StagedResumeCheckpoint {
+        state_path: state_path.clone(),
+        blob_id: blob_id.to_string(),
         total_bytes,
-        range_count = ranges.len(),
-        "Downloading package with ranged staged transfer"
-    );
+        ranges: ranges.clone(),
+        written: range_written.clone(),
+    };
+    checkpoint.save().await.context("Failed to write staged resume state")?;
 
-    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let downloaded_bytes = Arc::new(AtomicU64::new(completed_bytes));
     let transfer_token = cancellation_token.child_token();
     let progress_token = CancellationToken::new();
     let progress_task = tokio::spawn(staged_progress_loop(
         downloaded_bytes.clone(),
         total_bytes,
+        completed_bytes,
         progress_tx,
         progress_token.clone(),
+        checkpoint.clone(),
     ));
 
     let mut tasks = Vec::with_capacity(ranges.len());
-    for range in ranges {
+    for (range, range_written) in ranges.iter().copied().zip(range_written.iter().cloned()) {
         tasks.push(tokio::spawn(download_staged_range(
             client.clone(),
             url.to_string(),
             destination.to_path_buf(),
             range,
+            range_written,
             total_bytes,
             downloaded_bytes.clone(),
             transfer_token.clone(),
@@ -615,6 +749,9 @@ async fn download_package_staged(
 
     progress_token.cancel();
     let _ = join_transfer_task(progress_task).await;
+    if let Err(error) = checkpoint.save().await {
+        warn!(blob_id, error = %error, "Failed to persist final staged resume state");
+    }
     result?;
 
     let actual_len = fs::metadata(destination)
@@ -628,7 +765,7 @@ async fn download_package_staged(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StagedRange {
     index: usize,
     start: u64,
@@ -645,9 +782,18 @@ impl StagedRange {
     }
 }
 
-fn staged_download_ranges(total_bytes: u64) -> Vec<StagedRange> {
+fn normalized_staged_worker_count(workers: u32) -> usize {
+    workers.clamp(1, MAX_STAGED_DOWNLOAD_WORKERS) as usize
+}
+
+fn staged_resume_dir(destination_parent: &Path, app_full_name: &str) -> PathBuf {
+    destination_parent.join(format!(".{}.yaas-resume", sanitize_filename::sanitize(app_full_name)))
+}
+
+fn staged_download_ranges(total_bytes: u64, staged_download_workers: u32) -> Vec<StagedRange> {
+    let worker_limit = normalized_staged_worker_count(staged_download_workers);
     let max_parts = total_bytes.div_ceil(STAGED_MIN_PART_SIZE).max(1) as usize;
-    let part_count = STAGED_DOWNLOAD_WORKERS.min(max_parts).max(1);
+    let part_count = worker_limit.min(max_parts).max(1);
     let part_size = total_bytes.div_ceil(part_count as u64);
 
     (0..part_count)
@@ -659,11 +805,160 @@ fn staged_download_ranges(total_bytes: u64) -> Vec<StagedRange> {
         .collect()
 }
 
+/// Splits still-missing byte intervals until the requested worker count is reached.
+///
+/// This never merges intervals: completed bytes are holes in the pending set, so a
+/// range request must stay inside one contiguous missing interval.
+fn rebalance_staged_ranges(
+    mut ranges: Vec<StagedRange>,
+    staged_download_workers: u32,
+) -> Vec<StagedRange> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    let worker_limit = normalized_staged_worker_count(staged_download_workers);
+    let remaining_bytes: u64 = ranges.iter().map(|range| range.len()).sum();
+    let max_parts = remaining_bytes.div_ceil(STAGED_MIN_PART_SIZE).max(1) as usize;
+    let target_count = worker_limit.min(max_parts).max(1);
+
+    while ranges.len() < target_count {
+        let Some((index, range_len)) = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, range)| (index, range.len()))
+            .filter(|(_, len)| *len > 1)
+            .max_by_key(|(_, len)| *len)
+        else {
+            break;
+        };
+        let range = ranges[index];
+        let left_len = range_len / 2;
+        let left = StagedRange { index: 0, start: range.start, end: range.start + left_len - 1 };
+        let right = StagedRange { index: 0, start: range.start + left_len, end: range.end };
+        ranges.splice(index..=index, [left, right]);
+    }
+    ranges.sort_by_key(|range| range.start);
+    for (index, range) in ranges.iter_mut().enumerate() {
+        range.index = index;
+    }
+    ranges
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StagedPendingRange {
+    start: u64,
+    end: u64,
+    written: u64,
+}
+
+impl StagedPendingRange {
+    fn len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    fn remaining(&self) -> u64 {
+        self.len().saturating_sub(self.written)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StagedResumeState {
+    version: u32,
+    blob_id: String,
+    total_bytes: u64,
+    pending: Vec<StagedPendingRange>,
+}
+
+fn validate_staged_resume_state(
+    state: &StagedResumeState,
+    blob_id: &str,
+    total_bytes: u64,
+) -> Result<()> {
+    ensure!(state.version == STAGED_RESUME_STATE_VERSION, "unsupported resume state version");
+    ensure!(state.blob_id == blob_id, "resume state belongs to a different blob");
+    ensure!(state.total_bytes == total_bytes, "resume state has a different total size");
+    let mut previous_end: Option<u64> = None;
+    let mut remaining_bytes = 0_u64;
+    for pending in &state.pending {
+        ensure!(pending.start <= pending.end, "invalid pending range");
+        ensure!(pending.end < total_bytes, "pending range exceeds package size");
+        if let Some(previous_end) = previous_end {
+            ensure!(pending.start > previous_end, "pending ranges overlap or are unsorted");
+        }
+        let len = pending.len();
+        ensure!(pending.written <= len, "written bytes exceed range length");
+        remaining_bytes = remaining_bytes
+            .checked_add(len - pending.written)
+            .ok_or_else(|| anyhow!("resume remaining byte count overflow"))?;
+        previous_end = Some(pending.end);
+    }
+    ensure!(remaining_bytes <= total_bytes, "resume state covers too many bytes");
+    Ok(())
+}
+
+fn staged_resume_completed_bytes(state: &StagedResumeState) -> u64 {
+    state.total_bytes - state.pending.iter().map(StagedPendingRange::remaining).sum::<u64>()
+}
+
+fn staged_resume_ranges(state: &StagedResumeState) -> Vec<StagedRange> {
+    state
+        .pending
+        .iter()
+        .filter_map(|pending| {
+            (pending.written < pending.len()).then(|| StagedRange {
+                index: 0,
+                start: pending.start + pending.written,
+                end: pending.end,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct StagedResumeCheckpoint {
+    state_path: PathBuf,
+    blob_id: String,
+    total_bytes: u64,
+    ranges: Vec<StagedRange>,
+    written: Vec<Arc<AtomicU64>>,
+}
+
+impl StagedResumeCheckpoint {
+    async fn save(&self) -> Result<()> {
+        let state = StagedResumeState {
+            version: STAGED_RESUME_STATE_VERSION,
+            blob_id: self.blob_id.clone(),
+            total_bytes: self.total_bytes,
+            pending: self
+                .ranges
+                .iter()
+                .zip(self.written.iter())
+                .map(|(range, written)| StagedPendingRange {
+                    start: range.start,
+                    end: range.end,
+                    written: written.load(Ordering::Relaxed).min(range.len()),
+                })
+                .collect(),
+        };
+        let bytes =
+            serde_json::to_vec(&state).context("Failed to serialize staged resume state")?;
+        let temporary_path = self.state_path.with_extension("json.tmp");
+        fs::write(&temporary_path, &bytes)
+            .await
+            .with_context(|| format!("Failed to write {}", temporary_path.display()))?;
+        fs::rename(&temporary_path, &self.state_path)
+            .await
+            .with_context(|| format!("Failed to replace {}", self.state_path.display()))?;
+        Ok(())
+    }
+}
+
 async fn download_staged_range(
     client: reqwest::Client,
     url: String,
     destination: PathBuf,
     range: StagedRange,
+    range_written: Arc<AtomicU64>,
     total_bytes: u64,
     downloaded_bytes: Arc<AtomicU64>,
     cancellation_token: CancellationToken,
@@ -725,6 +1020,7 @@ async fn download_staged_range(
             }
         }
         written += chunk.len() as u64;
+        range_written.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
 
@@ -751,11 +1047,19 @@ async fn download_staged_range(
 async fn staged_progress_loop(
     downloaded_bytes: Arc<AtomicU64>,
     total_bytes: u64,
+    initial_bytes: u64,
     progress_tx: UnboundedSender<AppDownloadProgress>,
     cancellation_token: CancellationToken,
+    checkpoint: StagedResumeCheckpoint,
 ) -> Result<()> {
     let started_at = Instant::now();
     let mut speed_tracker = TransferSpeedTracker::new(SPEED_SAMPLE_WINDOW);
+    if initial_bytes > 0 {
+        // Seed the trailing window with the already-downloaded bytes so the first
+        // displayed speed does not treat the resumed prefix as a burst.
+        speed_tracker.record(initial_bytes, 0);
+    }
+    let mut last_checkpoint = Instant::now();
     loop {
         tokio::select! {
             _ = cancellation_token.cancelled() => break,
@@ -767,6 +1071,12 @@ async fn staged_progress_loop(
                     total_bytes: Some(total_bytes),
                     speed,
                 }));
+                if last_checkpoint.elapsed() >= STAGED_RESUME_CHECKPOINT_INTERVAL {
+                    if let Err(error) = checkpoint.save().await {
+                        warn!(error = %error, "Failed to checkpoint staged download");
+                    }
+                    last_checkpoint = Instant::now();
+                }
                 if bytes >= total_bytes {
                     break;
                 }
@@ -1028,7 +1338,7 @@ mod tests {
 
     #[test]
     fn staged_ranges_use_single_part_below_min_size() {
-        let ranges = staged_download_ranges(STAGED_MIN_PART_SIZE - 1);
+        let ranges = staged_download_ranges(STAGED_MIN_PART_SIZE - 1, 4);
 
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].start, 0);
@@ -1038,13 +1348,195 @@ mod tests {
     #[test]
     fn staged_ranges_cap_part_count_to_workers() {
         let total_bytes = STAGED_MIN_PART_SIZE * 10;
-        let ranges = staged_download_ranges(total_bytes);
+        let ranges = staged_download_ranges(total_bytes, 4);
 
-        assert_eq!(ranges.len(), STAGED_DOWNLOAD_WORKERS);
+        assert_eq!(ranges.len(), 4);
         assert_eq!(ranges[0].start, 0);
         assert_eq!(ranges.last().expect("last range").end, total_bytes - 1);
         for pair in ranges.windows(2) {
             assert_eq!(pair[0].end + 1, pair[1].start);
         }
+    }
+
+    #[test]
+    fn staged_ranges_use_configured_worker_count() {
+        let total_bytes = STAGED_MIN_PART_SIZE * 100;
+        for workers in [1_u32, 2, 4, 8, 16, 32] {
+            let ranges = staged_download_ranges(total_bytes, workers);
+            assert_eq!(ranges.len(), workers as usize);
+            assert_ranges_cover(&ranges, total_bytes);
+        }
+        assert_eq!(staged_download_ranges(total_bytes, 0).len(), 1);
+        assert_eq!(staged_download_ranges(total_bytes, 1_000).len(), 32);
+    }
+
+    fn assert_ranges_cover(ranges: &[StagedRange], total_bytes: u64) {
+        assert_eq!(ranges.first().expect("at least one range").start, 0);
+        assert_eq!(ranges.last().expect("at least one range").end, total_bytes - 1);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end + 1, pair[1].start);
+        }
+    }
+
+    #[test]
+    fn resume_state_restores_only_missing_bytes() {
+        let total_bytes = STAGED_MIN_PART_SIZE * 80;
+        let ranges = staged_download_ranges(total_bytes, 4);
+        let state = StagedResumeState {
+            version: STAGED_RESUME_STATE_VERSION,
+            blob_id: "blob".to_string(),
+            total_bytes,
+            pending: ranges
+                .iter()
+                .enumerate()
+                .map(|(index, range)| StagedPendingRange {
+                    start: range.start,
+                    end: range.end,
+                    written: match index {
+                        0 => range.len(),
+                        1 => range.len() / 2,
+                        3 => range.len() - 1,
+                        _ => 0,
+                    },
+                })
+                .collect(),
+        };
+
+        validate_staged_resume_state(&state, "blob", total_bytes).unwrap();
+        assert_eq!(
+            staged_resume_completed_bytes(&state),
+            ranges[0].len() + ranges[1].len() / 2 + ranges[3].len() - 1
+        );
+        let residual = staged_resume_ranges(&state);
+        assert_eq!(residual.len(), 3);
+        assert_eq!(residual[0].start, ranges[1].start + ranges[1].len() / 2);
+        assert_eq!(residual[0].end, ranges[1].end);
+        assert_eq!(residual[2].start, ranges[3].end);
+
+        let missing_bytes: u64 = residual.iter().map(|range| range.len()).sum();
+        let rebalanced = rebalance_staged_ranges(residual, 16);
+        assert_eq!(rebalanced.len(), 16);
+        assert_eq!(rebalanced.iter().map(|range| range.len()).sum::<u64>(), missing_bytes);
+        for pair in rebalanced.windows(2) {
+            assert!(pair[0].end < pair[1].start);
+        }
+
+        assert!(validate_staged_resume_state(&state, "other-blob", total_bytes).is_err());
+        assert!(validate_staged_resume_state(&state, "blob", total_bytes + 1).is_err());
+        let mut invalid = state.clone();
+        invalid.pending[1].start = invalid.pending[0].start;
+        assert!(validate_staged_resume_state(&invalid, "blob", total_bytes).is_err());
+    }
+
+    #[tokio::test]
+    async fn staged_download_resumes_after_truncated_response() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let total_bytes = 1_000_000_usize;
+        let body = std::sync::Arc::new(
+            (0..total_bytes).map(|index| (index * 31 + 7) as u8).collect::<Vec<_>>(),
+        );
+        let seen_ranges = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let request_counter = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let server_seen_ranges = seen_ranges.clone();
+        let server_body = body.clone();
+        let server_counter = request_counter.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request_text = String::from_utf8_lossy(&request);
+                let Some(range_header) = request_text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("range").then(|| value.trim().to_string())
+                }) else {
+                    continue;
+                };
+                server_seen_ranges.lock().await.push(range_header.clone());
+                let spec = range_header.strip_prefix("bytes=").unwrap();
+                let (start, end) = spec.split_once('-').unwrap();
+                let start: usize = start.parse().unwrap();
+                let end: usize = end.parse().unwrap();
+                let range_len = end - start + 1;
+                let attempt = server_counter.fetch_add(1, Ordering::SeqCst);
+                let send_len = if attempt == 0 { (range_len / 3).max(1) } else { range_len };
+                let headers = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {range_len}\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.write_all(&server_body[start..start + send_len]).await;
+                let _ = socket.shutdown().await;
+                if attempt > 0 {
+                    // The single range is complete; keep the listener alive until the test ends.
+                }
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let package_path = temp.path().join("package.yarc");
+        let url = format!("http://{address}/blob/test-blob");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (progress_tx, _progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<AppDownloadProgress>();
+        let cancellation = CancellationToken::new();
+
+        let first = download_package_staged(
+            &client,
+            &url,
+            &package_path,
+            "test-blob",
+            total_bytes as u64,
+            16,
+            progress_tx.clone(),
+            cancellation.clone(),
+        )
+        .await;
+        assert!(first.is_err(), "the truncated first response must fail");
+
+        let state_path = temp.path().join(STAGED_RESUME_STATE_FILE);
+        let state: StagedResumeState =
+            serde_json::from_slice(&fs::read(&state_path).await.unwrap()).unwrap();
+        validate_staged_resume_state(&state, "test-blob", total_bytes as u64).unwrap();
+        let written = state.pending[0].written;
+        assert!(written > 0 && written < total_bytes as u64, "written={written}");
+        assert_eq!(state.pending[0].start, 0);
+        assert_eq!(state.pending[0].end, total_bytes as u64 - 1);
+
+        download_package_staged(
+            &client,
+            &url,
+            &package_path,
+            "test-blob",
+            total_bytes as u64,
+            16,
+            progress_tx,
+            cancellation,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read(&package_path).await.unwrap(), *body);
+        let seen = seen_ranges.lock().await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], format!("bytes=0-{}", total_bytes - 1));
+        assert_eq!(seen[1], format!("bytes={written}-{}", total_bytes - 1));
+        server.abort();
     }
 }

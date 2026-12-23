@@ -866,6 +866,18 @@ abstract class AppLocalizations {
   /// **'Staged is usually faster, but needs about twice the app size in free disk space while downloading.'**
   String get settingsDownloadModeHelp;
 
+  /// No description provided for @settingsStagedDownloadWorkers.
+  ///
+  /// In en, this message translates to:
+  /// **'Staged download workers'**
+  String get settingsStagedDownloadWorkers;
+
+  /// No description provided for @settingsStagedDownloadWorkersHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Number of parallel Range requests used by staged downloads (1-32). Changes apply when a download starts or resumes.'**
+  String get settingsStagedDownloadWorkersHelp;
+
   /// No description provided for @settingsWriteLegacyReleaseJson.
   ///
   /// In en, this message translates to:
